@@ -1,5 +1,7 @@
+```bash
 cargo build
-./mmotd host:port java/legacy/bedrock/nethernet/qbasic/qfull
-Default Java; if not specified, it will automatically attempt to use it.
+./mmotd host:port [java/legacy/bedrock/nethernet/qbasic/qfull]
+```
+Java is used by default if no protocol is specified.
 
-thanks github.com/mcstatus-io/mcutil
+Thanks to [mcstatus-io/mcutil](https://github.com/mcstatus-io/mcutil).

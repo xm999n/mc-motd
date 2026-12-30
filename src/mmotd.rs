@@ -1,8 +1,9 @@
 use std::env;
 use std::fmt::Write as FmtWrite;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,9 @@ const DEFAULT_BEDROCK_PORT: u16 = 19132;
 const RECEIVE_LIMIT: u64 = 1 << 20;
 const PROTOCOL_VERSION: i32 = 47;
 const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_RESOLV_CONF: u64 = 64 * 1024;
+const MAX_CURL_OUTPUT: usize = 2 * 1024 * 1024;
 
 struct Config {
     host: String,
@@ -46,7 +50,7 @@ fn main() {
     let cfg = match parse_args(&args) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("{}", err);
+            eprintln!("{}", strip_formatting(&err));
             std::process::exit(1);
         }
     };
@@ -55,7 +59,7 @@ fn main() {
         match lookup(&cfg, type_name) {
             Ok(info) => print!("{}", render(&info)),
             Err(err) => {
-                eprintln!("{}: {}", type_name, err);
+                eprintln!("{}: {}", type_name, strip_formatting(&err));
                 std::process::exit(1);
             }
         }
@@ -75,7 +79,7 @@ fn main() {
     }
 
     for err in errors {
-        eprintln!("{}", err);
+        eprintln!("{}", strip_formatting(&err));
     }
 
     std::process::exit(1);
@@ -154,8 +158,8 @@ fn lookup(cfg: &Config, type_name: &str) -> Result<StatusInfo, String> {
     });
     let mut srv_info: Option<SrvInfo> = None;
 
-    if matches!(type_name, "java" | "legacy" | "raw" | "qbasic" | "qfull")
-        && port == DEFAULT_JAVA_PORT
+    if cfg.port.is_none()
+        && matches!(type_name, "java" | "legacy" | "raw" | "qbasic" | "qfull")
         && IpAddr::from_str(&host).is_err()
     {
         if let Ok(Some(record)) = lookup_srv(&host, TIMEOUT) {
@@ -185,6 +189,7 @@ fn lookup(cfg: &Config, type_name: &str) -> Result<StatusInfo, String> {
     Ok(info)
 }
 
+#[derive(Clone)]
 struct SrvRecord {
     priority: u16,
     weight: u16,
@@ -192,20 +197,54 @@ struct SrvRecord {
     target: String,
 }
 
+fn random_u32() -> u32 {
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let mut buf = [0u8; 4];
+        if f.read_exact(&mut buf).is_ok() {
+            return u32::from_le_bytes(buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    ((nanos.wrapping_mul(6364136223846793005) >> 32) ^ nanos ^ ((std::process::id() as u64) << 16))
+        as u32
+}
+
+fn random_dns_id() -> u16 {
+    (random_u32() & 0xFFFF) as u16
+}
+
+fn read_bounded(path: &str, limit: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
 fn nameservers() -> Vec<IpAddr> {
     let mut paths: Vec<String> = Vec::new();
 
     if let Ok(prefix) = env::var("PREFIX") {
-        paths.push(format!("{}/etc/resolv.conf", prefix));
+        let trimmed = prefix.trim_end_matches('/');
+        if !trimmed.is_empty() && trimmed.starts_with('/') {
+            paths.push(format!("{}/etc/resolv.conf", trimmed));
+        }
     }
 
     paths.push("/etc/resolv.conf".to_string());
     paths.push("/system/etc/resolv.conf".to_string());
 
     for path in paths {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = read_bounded(&path, MAX_RESOLV_CONF) else {
             continue;
         };
+
         let mut servers = Vec::new();
 
         for line in content.lines() {
@@ -234,14 +273,6 @@ fn nameservers() -> Vec<IpAddr> {
     Vec::new()
 }
 
-fn random_dns_id() -> u16 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    ((nanos ^ ((std::process::id() as u64) << 16)) & 0xFFFF) as u16
-}
-
 fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> Result<(), String> {
     let trimmed = name.trim_end_matches('.');
 
@@ -260,6 +291,33 @@ fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> Result<(), String> {
 
     out.push(0);
     Ok(())
+}
+
+fn select_srv_record(records: Vec<SrvRecord>) -> Option<SrvRecord> {
+    if records.is_empty() {
+        return None;
+    }
+
+    let min_priority = records.iter().map(|r| r.priority).min().unwrap();
+    let candidates: Vec<&SrvRecord> = records.iter().filter(|r| r.priority == min_priority).collect();
+
+    let total_weight: u32 = candidates.iter().map(|r| r.weight as u32).sum();
+
+    if total_weight == 0 {
+        return candidates.into_iter().next().cloned();
+    }
+
+    let random_value = random_u32() % total_weight;
+    let mut acc = 0u32;
+
+    for r in candidates {
+        acc += r.weight as u32;
+        if random_value < acc {
+            return Some(r.clone());
+        }
+    }
+
+    records.into_iter().next()
 }
 
 fn lookup_srv(host: &str, timeout: Duration) -> Result<Option<SrvRecord>, String> {
@@ -293,10 +351,7 @@ fn lookup_srv(host: &str, timeout: Duration) -> Result<Option<SrvRecord>, String
                     if records.is_empty() {
                         return Ok(None);
                     }
-
-                    let mut records = records;
-                    records.sort_by_key(|r| (r.priority, std::cmp::Reverse(r.weight)));
-                    return Ok(records.into_iter().next());
+                    return Ok(select_srv_record(records));
                 }
                 Err(err) => last_error = err,
             },
@@ -310,12 +365,14 @@ fn lookup_srv(host: &str, timeout: Duration) -> Result<Option<SrvRecord>, String
 fn query_dns_udp(server: SocketAddr, packet: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
     let bind = if server.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let sock = UdpSocket::bind(bind).map_err(|e| format!("UDP bind: {}", e))?;
+    sock.connect(server).map_err(|e| format!("UDP connect: {}", e))?;
+
     sock.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     sock.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-    sock.send_to(packet, server)
-        .map_err(|e| format!("DNS send: {}", e))?;
+    sock.send(packet).map_err(|e| format!("DNS send: {}", e))?;
+
     let mut buf = vec![0u8; 4096];
-    let (n, _) = sock.recv_from(&mut buf).map_err(|e| format!("DNS receive: {}", e))?;
+    let n = sock.recv(&mut buf).map_err(|e| format!("DNS receive: {}", e))?;
     buf.truncate(n);
     Ok(buf)
 }
@@ -437,7 +494,12 @@ fn parse_srv_response(data: &[u8], expected_id: u16) -> Result<Vec<SrvRecord>, S
             let priority = u16::from_be_bytes([data[pos], data[pos + 1]]);
             let weight = u16::from_be_bytes([data[pos + 2], data[pos + 3]]);
             let port = u16::from_be_bytes([data[pos + 4], data[pos + 5]]);
-            let (target, _) = parse_dns_name(data, pos + 6)?;
+
+            let (target, next_pos) = parse_dns_name(data, pos + 6)?;
+            if next_pos > pos + rdlength {
+                return Err("invalid SRV record: target name extends beyond rdata".to_string());
+            }
+
             let target = target.trim_end_matches('.').to_string();
 
             if !target.is_empty() {
@@ -460,19 +522,31 @@ fn render(info: &StatusInfo) -> String {
     let mut out = String::new();
 
     if let Some(description) = &info.description {
-        out.push_str(description);
+        out.push_str(&strip_formatting(description));
         out.push('\n');
     }
 
     out.push_str("=\n");
-    let _ = writeln!(out, "{}{}", pad_label("Type"), info.edition);
-    let _ = writeln!(out, "{}{}", pad_label("Software"), info.software.as_deref().unwrap_or("Unknown"));
-    let _ = writeln!(out, "{}{}", pad_label("Version"), info.version.as_deref().unwrap_or("Unknown"));
+    let _ = writeln!(out, "{}{}", pad_label("Type"), strip_formatting(info.edition));
+    let _ = writeln!(
+        out,
+        "{}{}",
+        pad_label("Software"),
+        strip_formatting(info.software.as_deref().unwrap_or("Unknown"))
+    );
+    let _ = writeln!(
+        out,
+        "{}{}",
+        pad_label("Version"),
+        strip_formatting(info.version.as_deref().unwrap_or("Unknown"))
+    );
     let _ = writeln!(
         out,
         "{}{}",
         pad_label("Protocol"),
-        info.protocol.map(|v| v.to_string()).unwrap_or_else(|| "Unknown".to_string())
+        info.protocol
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "Unknown".to_string())
     );
     let _ = writeln!(
         out,
@@ -492,7 +566,11 @@ fn render(info: &StatusInfo) -> String {
             pad_label("SRV"),
             format!(
                 "{} -> {}:{} (priority {}, weight {})",
-                srv.name, srv.target, srv.port, srv.priority, srv.weight
+                strip_formatting(&srv.name),
+                strip_formatting(&srv.target),
+                srv.port,
+                srv.priority,
+                srv.weight
             )
         );
     }
@@ -506,10 +584,15 @@ fn render(info: &StatusInfo) -> String {
         for (name, id) in &info.players {
             match id {
                 Some(id) => {
-                    let _ = writeln!(out, "  {} : {}", name, id);
+                    let _ = writeln!(
+                        out,
+                        "  {} : {}",
+                        strip_formatting(name),
+                        strip_formatting(id)
+                    );
                 }
                 None => {
-                    let _ = writeln!(out, "  {}", name);
+                    let _ = writeln!(out, "  {}", strip_formatting(name));
                 }
             }
         }
@@ -614,12 +697,16 @@ fn read_varint<R: Read>(r: &mut R) -> Result<i32, String> {
     loop {
         let mut byte = [0u8; 1];
         r.read_exact(&mut byte).map_err(|e| format!("read: {}", e))?;
-        result |= ((byte[0] & 0x7f) as u32) << position;
+        let value = (byte[0] & 0x7f) as u32;
+        if position == 28 && value > 0x0f {
+            return Err("varint is too big".to_string());
+        }
+        result |= value << position;
         if byte[0] & 0x80 == 0 {
             break;
         }
         position += 7;
-        if position >= 32 {
+        if position >= 35 {
             return Err("varint is too big".to_string());
         }
     }
@@ -737,6 +824,9 @@ fn parse_player_id(value: &Json) -> Option<String> {
 
             for (i, item) in items.iter().enumerate() {
                 let n = item.as_f64()? as u64;
+                if n > 0xFF {
+                    return None;
+                }
 
                 if i < 2 {
                     a |= n << ((i % 2) * 8);
@@ -784,7 +874,17 @@ fn detect_software(json: &Json, version_name: &str) -> Option<String> {
             if !kind.is_empty() {
                 return Some(match kind {
                     "FML" | "FML2" => "Forge".to_string(),
-                    other => other.to_string(),
+                    other => {
+                        let cleaned: String = other
+                            .chars()
+                            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                            .take(64)
+                            .collect();
+                        if cleaned.is_empty() {
+                            return None;
+                        }
+                        cleaned
+                    }
                 });
             }
         }
@@ -813,13 +913,19 @@ fn legacy_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo,
 
     let length = u16::from_be_bytes([header[1], header[2]]) as usize;
     if length < 2 {
-        return Err(format!("status: received status response with no data (bytes={})", length));
+        return Err(format!(
+            "status: received status response with no data (bytes={})",
+            length
+        ));
     }
 
     let mut raw = vec![0u8; length * 2];
     stream.read_exact(&mut raw).map_err(|e| format!("read: {}", e))?;
 
-    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
     let text = String::from_utf16(&units).map_err(|e| format!("status: invalid UTF-16: {}", e))?;
 
     if units.first() == Some(&0x00A7) && units.get(1) == Some(&0x0031) {
@@ -833,8 +939,12 @@ fn legacy_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo,
         }
 
         let protocol = split[1].parse::<i64>().map_err(|e| format!("invalid protocol: {}", e))?;
-        let online = split[4].parse::<i64>().map_err(|e| format!("invalid online players: {}", e))?;
-        let max = split[5].parse::<i64>().map_err(|e| format!("invalid max players: {}", e))?;
+        let online = split[4]
+            .parse::<i64>()
+            .map_err(|e| format!("invalid online players: {}", e))?;
+        let max = split[5]
+            .parse::<i64>()
+            .map_err(|e| format!("invalid max players: {}", e))?;
         let version_name = strip_formatting(split[2]);
 
         return Ok(StatusInfo {
@@ -859,8 +969,12 @@ fn legacy_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo,
         ));
     }
 
-    let online = split[1].parse::<i64>().map_err(|e| format!("invalid online players: {}", e))?;
-    let max = split[2].parse::<i64>().map_err(|e| format!("invalid max players: {}", e))?;
+    let online = split[1]
+        .parse::<i64>()
+        .map_err(|e| format!("invalid online players: {}", e))?;
+    let max = split[2]
+        .parse::<i64>()
+        .map_err(|e| format!("invalid max players: {}", e))?;
 
     Ok(StatusInfo {
         edition: "Java",
@@ -912,6 +1026,10 @@ fn bedrock_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo
         return Err("response too short".to_string());
     }
 
+    if data[17..33] != MAGIC {
+        return Err("invalid magic in response".to_string());
+    }
+
     let strlen = u16::from_be_bytes([data[33], data[34]]) as usize;
 
     if data.len() < 35 + strlen {
@@ -933,10 +1051,28 @@ fn bedrock_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo
 
         match k {
             1 => motd = value.to_string(),
-            2 => protocol = Some(value.parse::<i64>().map_err(|e| format!("invalid protocol: {}", e))?),
+            2 => {
+                protocol = Some(
+                    value
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid protocol: {}", e))?,
+                )
+            }
             3 => version = Some(value.to_string()),
-            4 => online = Some(value.parse::<i64>().map_err(|e| format!("invalid online players: {}", e))?),
-            5 => max = Some(value.parse::<i64>().map_err(|e| format!("invalid max players: {}", e))?),
+            4 => {
+                online = Some(
+                    value
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid online players: {}", e))?,
+                )
+            }
+            5 => {
+                max = Some(
+                    value
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid max players: {}", e))?,
+                )
+            }
             7 => {
                 motd.push('\n');
                 motd.push_str(value);
@@ -945,7 +1081,11 @@ fn bedrock_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo
         }
     }
 
-    let description = if motd.is_empty() { None } else { Some(strip_formatting(&motd)) };
+    let description = if motd.is_empty() {
+        None
+    } else {
+        Some(strip_formatting(&motd))
+    };
 
     Ok(StatusInfo {
         edition: "Bedrock",
@@ -958,6 +1098,60 @@ fn bedrock_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo
         players: Vec::new(),
         srv: None,
     })
+}
+
+fn curl_capped(args: &[&str]) -> Result<String, String> {
+    let mut child = Command::new("curl")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("curl unavailable: {}", e))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "no stdout pipe".to_string())?;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() + n > MAX_CURL_OUTPUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("curl output exceeds limit".to_string());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("read curl output: {}", e));
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| format!("wait curl: {}", e))?;
+
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut err_pipe) = child.stderr.take() {
+            let _ = err_pipe.read_to_string(&mut stderr);
+        }
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            "request failed".to_string()
+        } else {
+            msg.to_string()
+        });
+    }
+
+    String::from_utf8(buf).map_err(|_| "non-UTF8 response".to_string())
 }
 
 fn nethernet_status(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo, String> {
@@ -973,27 +1167,26 @@ fn nethernet_status(host: &str, port: u16, timeout: Duration) -> Result<StatusIn
     for scheme in ["https", "http"] {
         let url = format!("{}://{}/v1/join", scheme, address);
 
-        match Command::new("curl")
-            .args(["-fsS", "--max-time", &max_time, "-H", "Accept: application/json", &url])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let body = String::from_utf8_lossy(&out.stdout).trim().to_string();
-
-                match parse_nethernet_status(&body) {
-                    Ok(info) => return Ok(info),
-                    Err(err) => errors.push(format!("{}: {}", scheme, err)),
+        match curl_capped(&[
+            "-fsS",
+            "--max-time",
+            &max_time,
+            "--max-filesize",
+            "1048576",
+            "-H",
+            "Accept: application/json",
+            &url,
+        ]) {
+            Ok(body) => match parse_nethernet_status(&body) {
+                Ok(info) => return Ok(info),
+                Err(err) => errors.push(format!("{}: {}", scheme, err)),
+            },
+            Err(err) => {
+                if err.starts_with("curl unavailable") {
+                    return Err(err);
                 }
+                errors.push(format!("{}: {}", scheme, err));
             }
-            Ok(out) => {
-                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                errors.push(format!(
-                    "{}: {}",
-                    scheme,
-                    if msg.is_empty() { "request failed".to_string() } else { msg }
-                ));
-            }
-            Err(e) => return Err(format!("curl unavailable: {}", e)),
         }
     }
 
@@ -1029,7 +1222,11 @@ fn parse_nethernet_status(body: &str) -> Result<StatusInfo, String> {
     Ok(StatusInfo {
         edition: "Bedrock",
         software: None,
-        description: if motd.is_empty() { None } else { Some(strip_formatting(&motd)) },
+        description: if motd.is_empty() {
+            None
+        } else {
+            Some(strip_formatting(&motd))
+        },
         version: json.get("version").and_then(|v| v.as_str()).map(|s| s.to_string()),
         protocol: json.get("protocol").and_then(|v| v.as_i64()),
         online: json.get("players").and_then(|v| v.as_i64()),
@@ -1112,7 +1309,9 @@ fn query_handshake(sock: &UdpSocket, session: i32) -> Result<i32, String> {
 
     let mut cursor = Cursor { data, pos: 5 };
     let token = cursor.read_nt()?;
-    token.parse::<i32>().map_err(|e| format!("query: invalid challenge token: {}", e))
+    token
+        .parse::<i32>()
+        .map_err(|e| format!("query: invalid challenge token: {}", e))
 }
 
 fn query_basic(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo, String> {
@@ -1154,8 +1353,14 @@ fn query_basic(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo, S
     let motd = c.read_nt()?;
     let _game_type = c.read_nt()?;
     let _map = c.read_nt()?;
-    let online = c.read_nt()?.parse::<i64>().map_err(|e| format!("invalid online players: {}", e))?;
-    let max = c.read_nt()?.parse::<i64>().map_err(|e| format!("invalid max players: {}", e))?;
+    let online = c
+        .read_nt()?
+        .parse::<i64>()
+        .map_err(|e| format!("invalid online players: {}", e))?;
+    let max = c
+        .read_nt()?
+        .parse::<i64>()
+        .map_err(|e| format!("invalid max players: {}", e))?;
     let _host_port = c.read_u16_le()?;
     let _host_ip = c.read_nt()?;
 
@@ -1252,9 +1457,59 @@ fn query_full(host: &str, port: u16, timeout: Duration) -> Result<StatusInfo, St
     })
 }
 
+fn remove_ansi_and_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                match chars.peek() {
+                    Some('[') => {
+                        chars.next();
+                        while let Some(&next) = chars.peek() {
+                            chars.next();
+                            if ('@'..='~').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(&next) = chars.peek() {
+                            if next == '\x07' {
+                                chars.next();
+                                break;
+                            }
+                            if next == '\x1b' {
+                                chars.next();
+                                if chars.peek() == Some(&'\\') {
+                                    chars.next();
+                                }
+                                break;
+                            }
+                            chars.next();
+                        }
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => {}
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {}
+            _ => out.push(c),
+        }
+    }
+
+    out
+}
+
 fn strip_formatting(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars();
+    let cleaned = remove_ansi_and_controls(text);
+    let mut out = String::with_capacity(cleaned.len());
+    let mut chars = cleaned.chars();
 
     while let Some(c) = chars.next() {
         if c == '\u{00A7}' {
@@ -1358,6 +1613,7 @@ fn format_number(value: f64) -> String {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -1365,6 +1621,7 @@ impl<'a> JsonParser<'a> {
         let mut parser = JsonParser {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         parser.skip_whitespace();
         let value = parser.value()?;
@@ -1378,7 +1635,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn skip_whitespace(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t')
+        {
             self.pos += 1;
         }
     }
@@ -1388,9 +1647,17 @@ impl<'a> JsonParser<'a> {
     }
 
     fn value(&mut self) -> Result<Json, String> {
-        self.skip_whitespace();
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting too deep".to_string());
+        }
 
-        match self.peek().ok_or_else(|| "unexpected end of JSON".to_string())? {
+        self.skip_whitespace();
+        let first = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_string())?;
+
+        self.depth += 1;
+        let result = match first {
             b'{' => self.object(),
             b'[' => self.array(),
             b'"' => self.string().map(Json::Str),
@@ -1407,8 +1674,10 @@ impl<'a> JsonParser<'a> {
                 Ok(Json::Null)
             }
             b'-' | b'0'..=b'9' => self.number(),
-            c => Err(format!("unexpected character in JSON: {}", c as char)),
-        }
+            c => Err(format!("unexpected character in JSON: 0x{:02x}", c)),
+        };
+        self.depth -= 1;
+        result
     }
 
     fn literal(&mut self, expected: &str) -> Result<(), String> {
@@ -1436,7 +1705,7 @@ impl<'a> JsonParser<'a> {
         }
 
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
-        let value: f64 = text.parse().map_err(|_| format!("invalid number: {}", text))?;
+        let value: f64 = text.parse().map_err(|_| format!("invalid number: {:?}", text))?;
         Ok(Json::Num(value))
     }
 
@@ -1455,7 +1724,10 @@ impl<'a> JsonParser<'a> {
             match b {
                 b'"' => return Ok(out),
                 b'\\' => {
-                    let esc = *self.bytes.get(self.pos).ok_or_else(|| "unterminated escape".to_string())?;
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "unterminated escape".to_string())?;
                     self.pos += 1;
 
                     match esc {
@@ -1471,15 +1743,20 @@ impl<'a> JsonParser<'a> {
                             let code = self.hex4()?;
 
                             if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos) == Some(&b'\\') && self.bytes.get(self.pos + 1) == Some(&b'u') {
+                                if self.bytes.get(self.pos) == Some(&b'\\')
+                                    && self.bytes.get(self.pos + 1) == Some(&b'u')
+                                {
                                     self.pos += 2;
                                     let low = self.hex4()?;
 
                                     if (0xDC00..=0xDFFF).contains(&low) {
                                         let cp = 0x10000
-                                            + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                            + (((code as u32 - 0xD800) << 10)
+                                                | (low as u32 - 0xDC00));
                                         out.push(
-                                            char::from_u32(cp).ok_or_else(|| "invalid unicode escape".to_string())?,
+                                            char::from_u32(cp).ok_or_else(|| {
+                                                "invalid unicode escape".to_string()
+                                            })?,
                                         );
                                     } else {
                                         return Err("invalid surrogate pair".to_string());
@@ -1489,11 +1766,12 @@ impl<'a> JsonParser<'a> {
                                 }
                             } else {
                                 out.push(
-                                    char::from_u32(code as u32).ok_or_else(|| "invalid unicode escape".to_string())?,
+                                    char::from_u32(code as u32)
+                                        .ok_or_else(|| "invalid unicode escape".to_string())?,
                                 );
                             }
                         }
-                        other => return Err(format!("invalid escape: \\{}", other as char)),
+                        other => return Err(format!("invalid escape: \\x{:02x}", other)),
                     }
                 }
                 _ => {
@@ -1502,11 +1780,14 @@ impl<'a> JsonParser<'a> {
                     } else {
                         let start = self.pos - 1;
 
-                        while self.pos < self.bytes.len() && (self.bytes[self.pos] & 0xC0) == 0x80 {
+                        while self.pos < self.bytes.len()
+                            && (self.bytes[self.pos] & 0xC0) == 0x80
+                        {
                             self.pos += 1;
                         }
 
-                        let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
+                        let text = std::str::from_utf8(&self.bytes[start..self.pos])
+                            .map_err(|e| e.to_string())?;
                         out.push_str(text);
                     }
                 }
@@ -1521,8 +1802,10 @@ impl<'a> JsonParser<'a> {
             return Err("truncated unicode escape".to_string());
         }
 
-        let text = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).map_err(|e| e.to_string())?;
-        let value = u16::from_str_radix(text, 16).map_err(|_| format!("invalid unicode escape: {}", text))?;
+        let text = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|e| e.to_string())?;
+        let value = u16::from_str_radix(text, 16)
+            .map_err(|_| format!("invalid unicode escape: {:?}", text))?;
         self.pos += 4;
         Ok(value)
     }
