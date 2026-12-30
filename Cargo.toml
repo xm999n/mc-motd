@@ -1,0 +1,16 @@
+[package]
+name = "mmotd"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "mmotd"
+path = "src/mmotd.rs"
+
+[profile.dev]
+opt-level = "z"
+strip = true
+
+[profile.release]
+opt-level = "z"
+strip = true
